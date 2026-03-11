@@ -13,8 +13,15 @@ from scripts.evaluator import DatasetType
 from scripts.optimizer_utils.convergence_utils import ConvergenceUtils
 from scripts.optimizer_utils.data_utils import DataUtils
 from scripts.optimizer_utils.evaluation_utils import EvaluationUtils
-from scripts.optimizer_utils.experience_utils import ExperienceUtils
+# 使用增强版经验工具（深度经验积累机制）
+try:
+    from scripts.optimizer_utils.enhanced_experience_utils import EnhancedExperienceUtils as ExperienceUtils
+except ImportError:
+    from scripts.optimizer_utils.experience_utils import ExperienceUtils
 from scripts.optimizer_utils.graph_utils import GraphUtils
+# 并行化 MCTS 与启发式选择器
+from scripts.mcts.parallel_mcts import ParallelMCTS
+from scripts.optimizer_utils.heuristic_selector import HeuristicSelector
 from scripts.async_llm import create_llm_instance
 from scripts.formatter import XmlFormatter, FormatError
 from scripts.logs import logger
@@ -64,9 +71,14 @@ class Optimizer:
 
         self.graph_utils = GraphUtils(self.root_path)
         self.data_utils = DataUtils(self.root_path)
-        self.experience_utils = ExperienceUtils(self.root_path)
+        # 增强版经验工具：传入 LLM config 以支持失败原因分析
+        self.experience_utils = ExperienceUtils(self.root_path, llm_config=opt_llm_config)
         self.evaluation_utils = EvaluationUtils(self.root_path)
         self.convergence_utils = ConvergenceUtils(self.root_path)
+        # 并行化 MCTS（多 Worker 并发评估候选工作流）
+        self.parallel_mcts = ParallelMCTS(num_workers=3)
+        # 启发式选择器（基于历史经验指导搜索方向）
+        self.heuristic_selector = HeuristicSelector(self.experience_utils)
 
     def optimize(self, mode: OptimizerType = "Graph"):
         if mode == "Test":
@@ -133,6 +145,15 @@ class Optimizer:
             directory = self.graph_utils.create_round_directory(graph_path, self.round + 1)
 
             top_rounds = self.data_utils.get_top_rounds(self.sample)
+
+            # TODO[并行化]: 启用并行评估时，使用 parallel_mcts.parallel_expand(candidates, evaluator)
+            #   candidates = [{"graph": g, "prompt": p, "sample": s} for s, g, p in expanded_list]
+            #   results = asyncio.run(self.parallel_mcts.parallel_expand(candidates, evaluator))
+            #   best = max(results, key=lambda x: x["score"])
+
+            # TODO[启发式]: 使用 heuristic_selector 替换随机选择
+            #   processed_experience = self.experience_utils.load_experience()
+            #   top_rounds = self.heuristic_selector.select_best_candidates(top_rounds, processed_experience, k=3)
             sample = self.data_utils.select_round(top_rounds)
 
             prompt, graph_load = self.graph_utils.read_graph_files(sample["round"], graph_path)

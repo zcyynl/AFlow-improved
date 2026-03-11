@@ -408,3 +408,351 @@ class MdEnsemble(Operator):
         most_frequent_index = Counter(all_responses).most_common(1)[0][0]
         final_answer = solutions[most_frequent_index]
         return {"solution": final_answer}
+
+
+# ============================================================
+# 新增算子：ReActOperator / CodeActOperator / ReCodeOperator
+# ============================================================
+
+import re
+import subprocess
+import tempfile
+import os
+from dataclasses import dataclass
+
+
+@dataclass
+class ExecutionResult:
+    """代码执行结果"""
+    success: bool
+    output: str
+    error: str
+
+
+class SandboxExecutor:
+    """简单的 Python 代码执行沙箱（subprocess 隔离）"""
+
+    def __init__(self, timeout: int = 30):
+        self.timeout = timeout
+
+    def execute(self, code: str) -> ExecutionResult:
+        """执行 Python 代码，返回 ExecutionResult"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+            f.write(code)
+            tmp_path = f.name
+
+        try:
+            result = subprocess.run(
+                ["python3", tmp_path],
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+            return ExecutionResult(
+                success=(result.returncode == 0),
+                output=result.stdout.strip(),
+                error=result.stderr.strip(),
+            )
+        except subprocess.TimeoutExpired:
+            return ExecutionResult(success=False, output="", error="Execution timed out")
+        except Exception as e:
+            return ExecutionResult(success=False, output="", error=str(e))
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+class ReActOperator(Operator):
+    """
+    ReAct 算子：Thought → Action → Observe 循环。
+
+    对 MCTS 来说是一个黑盒节点，内部迭代直到任务解决或达到最大步数。
+    支持三种 Action：Search（LLM 模拟）、Calculate（eval 计算）、Finish（返回答案）。
+    """
+
+    def __init__(self, llm: AsyncLLM, name: str = "ReAct", max_steps: int = 5):
+        super().__init__(llm, name)
+        self.max_steps = max_steps
+
+    async def __call__(self, task: str, context: str = "") -> dict:
+        """
+        执行 ReAct 循环。
+
+        Args:
+            task: 任务描述
+            context: 初始上下文
+
+        Returns:
+            {"result": 最终答案, "history": 完整推理历史}
+        """
+        history = context
+        for step in range(self.max_steps):
+            logger.info(f"[ReAct] step {step + 1}/{self.max_steps}")
+
+            thought = await self._think(task, history)
+            action, action_input = await self._decide_action(thought, task, history)
+            observation = await self._execute_action(action, action_input)
+
+            history += (
+                f"\nThought: {thought}"
+                f"\nAction: {action}[{action_input}]"
+                f"\nObservation: {observation}"
+            )
+
+            if action.strip().lower() == "finish":
+                return {"result": self._extract_answer(observation), "history": history}
+
+        # 达到最大步数，返回最后的历史作为结果
+        return {"result": history, "history": history}
+
+    async def _think(self, task: str, history: str) -> str:
+        prompt = f"""You are solving a task step by step using the ReAct framework.
+
+Task: {task}
+History so far:
+{history if history else "(none)"}
+
+What is your next thought? Output a single concise sentence describing what you plan to do next."""
+        return (await self.llm(prompt)).strip()
+
+    async def _decide_action(self, thought: str, task: str, history: str) -> tuple:
+        prompt = f"""Based on the following thought, decide the next action.
+
+Task: {task}
+History: {history if history else "(none)"}
+Current thought: {thought}
+
+Choose one action:
+- Search[query]       : search for information using a query
+- Calculate[expr]     : evaluate a math expression (Python syntax)
+- Finish[answer]      : return the final answer
+
+Output exactly one line in the format:  ActionName[input]
+Do not add any explanation."""
+        response = (await self.llm(prompt)).strip()
+        return self._parse_action(response)
+
+    def _parse_action(self, response: str) -> tuple:
+        """从 LLM 输出中解析 Action 和 ActionInput"""
+        match = re.match(r"(\w+)\[(.+)\]", response, re.DOTALL)
+        if match:
+            return match.group(1), match.group(2).strip()
+        # 兜底：无法解析则 Finish
+        return "Finish", response
+
+    async def _execute_action(self, action: str, action_input: str) -> str:
+        action_lower = action.strip().lower()
+        if action_lower == "search":
+            return await self._search(action_input)
+        elif action_lower == "calculate":
+            return self._calculate(action_input)
+        elif action_lower == "finish":
+            return action_input
+        else:
+            # 未知 Action，用 LLM 执行
+            prompt = f"Action: {action}\nInput: {action_input}\nPlease perform this action and return the result."
+            return (await self.llm(prompt)).strip()
+
+    async def _search(self, query: str) -> str:
+        """用 LLM 模拟搜索"""
+        prompt = f"Please provide a concise and factual answer to the following search query:\n{query}"
+        return (await self.llm(prompt)).strip()
+
+    def _calculate(self, expr: str) -> str:
+        """安全计算数学表达式"""
+        try:
+            result = eval(expr, {"__builtins__": {}}, {})  # noqa: S307
+            return str(result)
+        except Exception as e:
+            return f"Calculation error: {e}"
+
+    def _extract_answer(self, observation: str) -> str:
+        return observation.strip()
+
+
+class CodeActOperator(Operator):
+    """
+    CodeAct 算子：生成代码 → 沙箱执行 → 自动修正。
+
+    核心优势：代码可验证（跑通=成功），可做多件事，可复用。
+    """
+
+    def __init__(
+        self,
+        llm: AsyncLLM,
+        name: str = "CodeAct",
+        max_retries: int = 3,
+        sandbox_timeout: int = 30,
+    ):
+        super().__init__(llm, name)
+        self.max_retries = max_retries
+        self.sandbox = SandboxExecutor(timeout=sandbox_timeout)
+
+    async def __call__(self, task: str) -> dict:
+        """
+        执行 CodeAct 流程。
+
+        Args:
+            task: 任务描述
+
+        Returns:
+            {"result": 执行结果或 None, "success": bool, "attempts": 尝试次数}
+        """
+        current_task = task
+        for attempt in range(self.max_retries):
+            logger.info(f"[CodeAct] attempt {attempt + 1}/{self.max_retries}")
+
+            code = await self._generate_code(current_task, attempt)
+            exec_result = self.sandbox.execute(code)
+
+            if exec_result.success and self._validate_result(exec_result.output, task):
+                return {"result": exec_result.output, "success": True, "attempts": attempt + 1}
+
+            if attempt < self.max_retries - 1:
+                current_task = self._repair_prompt(code, exec_result.error or "Empty output", task)
+                logger.warning(f"[CodeAct] attempt {attempt + 1} failed, retrying. Error: {exec_result.error[:200]}")
+
+        return {"result": None, "success": False, "attempts": self.max_retries}
+
+    async def _generate_code(self, task: str, attempt: int = 0) -> str:
+        retry_hint = "\nPrevious attempt failed. Please fix the errors and try again." if attempt > 0 else ""
+        prompt = f"""Write Python code to solve the following task.{retry_hint}
+
+Task: {task}
+
+Requirements:
+- Output only the Python code block, no explanations
+- The code should print the final result to stdout
+- Use only standard library modules
+
+```python
+"""
+        response = (await self.llm(prompt)).strip()
+        return self._extract_code(response)
+
+    def _extract_code(self, text: str) -> str:
+        """从 LLM 输出中提取 Python 代码块"""
+        # 尝试提取 ```python ... ``` 块
+        match = re.search(r"```(?:python)?\n?(.*?)```", text, re.DOTALL)
+        if match:
+            return match.group(1).strip()
+        # 没有代码块标记，直接返回
+        return text.strip()
+
+    def _validate_result(self, output: str, task: str) -> bool:
+        """简单验证：输出非空即视为成功"""
+        return bool(output and output.strip())
+
+    def _repair_prompt(self, code: str, error: str, original_task: str) -> str:
+        return f"""Previous code failed with error:
+{error}
+
+Original task: {original_task}
+
+Previous (broken) code:
+```python
+{code}
+```
+
+Fix the code to solve the task correctly."""
+
+
+class ReCodeOperator(Operator):
+    """
+    ReCode 算子：递归分解 → 逐层解决 → 聚合结果。
+
+    核心思想：高层任务分解为子任务，子任务可继续分解或直接执行，自动聚合子任务结果。
+    """
+
+    def __init__(self, llm: AsyncLLM, name: str = "ReCode", max_depth: int = 3):
+        super().__init__(llm, name)
+        self.max_depth = max_depth
+
+    async def __call__(self, task: str, depth: int = 0) -> dict:
+        """
+        递归处理任务。
+
+        Args:
+            task: 任务描述
+            depth: 当前递归深度（内部使用）
+
+        Returns:
+            {"result": 最终结果, "depth": 实际深度}
+        """
+        logger.info(f"[ReCode] depth={depth}, task={task[:80]}...")
+
+        # 达到最大深度或判断为原子任务时直接执行
+        if depth >= self.max_depth or await self._is_atomic(task):
+            result = await self._execute_primitive(task)
+            return {"result": result, "depth": depth}
+
+        # 分解任务
+        subtasks = await self._decompose(task)
+        if not subtasks:
+            result = await self._execute_primitive(task)
+            return {"result": result, "depth": depth}
+
+        # 递归处理每个子任务
+        sub_results = []
+        for subtask in subtasks:
+            sub_out = await self(subtask, depth + 1)
+            sub_results.append(sub_out["result"])
+
+        # 聚合结果
+        final = await self._aggregate(sub_results, task)
+        return {"result": final, "depth": depth}
+
+    async def _is_atomic(self, task: str) -> bool:
+        """询问 LLM 任务是否为原子任务（可一步解决）"""
+        prompt = f"""Is the following task simple enough to be solved in a single step, without breaking it into subtasks?
+
+Task: {task}
+
+Answer with only 'yes' or 'no'."""
+        response = (await self.llm(prompt)).strip().lower()
+        return response.startswith("yes")
+
+    async def _decompose(self, task: str) -> List[str]:
+        """将任务分解为 2-4 个子任务"""
+        prompt = f"""Break down the following task into 2 to 4 smaller, independent subtasks.
+
+Task: {task}
+
+Output each subtask on a new line, numbered like:
+1. subtask one
+2. subtask two
+3. subtask three
+
+Do not add any extra explanation."""
+        response = (await self.llm(prompt)).strip()
+        return self._parse_subtasks(response)
+
+    def _parse_subtasks(self, text: str) -> List[str]:
+        """从编号列表中解析子任务"""
+        subtasks = []
+        for line in text.splitlines():
+            line = line.strip()
+            match = re.match(r"^\d+[\.\)]\s*(.+)", line)
+            if match:
+                subtasks.append(match.group(1).strip())
+        return subtasks
+
+    async def _execute_primitive(self, task: str) -> str:
+        """直接用 LLM 执行原子任务"""
+        prompt = f"Solve this task concisely:\n{task}"
+        return (await self.llm(prompt)).strip()
+
+    async def _aggregate(self, results: List[str], original_task: str) -> str:
+        """聚合子任务结果为最终答案"""
+        results_text = "\n".join(f"{i + 1}. {r}" for i, r in enumerate(results))
+        prompt = f"""Combine the following sub-results into a single coherent final answer.
+
+Original task: {original_task}
+
+Sub-results:
+{results_text}
+
+Final answer:"""
+        return (await self.llm(prompt)).strip()
